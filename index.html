@@ -1,0 +1,1688 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Subway Run — three.js</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #8fc9f2; font-family: system-ui, "Segoe UI", Roboto, sans-serif; }
+  #game { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #hud { position: fixed; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; pointer-events: none; color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.45); font-weight: 800; }
+  #hud .box { background: rgba(0,0,0,.28); padding: 8px 14px; border-radius: 12px; font-size: 18px; letter-spacing: .5px; }
+  #hud small { display: block; font-size: 11px; font-weight: 600; opacity: .85; letter-spacing: 1.5px; }
+  #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: linear-gradient(180deg, rgba(6,20,40,.55), rgba(6,20,40,.75)); transition: opacity .25s; }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  .card { background: #fff; color: #1b2430; border-radius: 22px; padding: 28px 30px; text-align: center; width: min(420px, 86vw); box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+  .card h1 { margin: 0 0 4px; font-size: 32px; letter-spacing: 1px; color: #ff7a1a; }
+  .card h1 span { color: #1b2430; }
+  .card p { margin: 8px 0; font-size: 14px; line-height: 1.5; color: #445; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; text-align: left; margin: 14px auto 18px; font-size: 13px; width: fit-content; }
+  .keys b { background: #eef2f7; border: 1px solid #d5dce6; border-radius: 6px; padding: 2px 8px; font-size: 12px; text-align: center; }
+  button { background: #ff7a1a; color: #fff; border: 0; border-radius: 14px; padding: 14px 34px; font-size: 18px; font-weight: 800; cursor: pointer; box-shadow: 0 6px 0 #c8560a; }
+  button:active { transform: translateY(3px); box-shadow: 0 3px 0 #c8560a; }
+  #result { font-size: 15px; margin: 0 0 14px; color: #334; }
+  #result b { font-size: 24px; color: #ff7a1a; display: block; }
+  #pursuit {position:fixed;top:82px;left:50%;transform:translateX(-50%);padding:7px 14px 11px;background:#321c30ed;color:#fff4d8;border-radius:10px;font-size:12px;font-weight:850;letter-spacing:1px;white-space:nowrap;overflow:hidden;pointer-events:none}
+  #pursuit i {position:absolute;bottom:0;left:0;width:100%;height:5px;background:#ff7848;transform-origin:left}
+  #hud {font-variant-numeric:tabular-nums}
+  @media(max-width:480px){#hud {left:6px;right:6px} #hud .box {font-size:14px;padding:7px 5px} #hud small{font-size:9px;letter-spacing:.3px}}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="pursuit" hidden>GARDE À TES TROUSSES<i></i></div>
+<div id="hud">
+  <div class="box"><small>SCORE</small><span id="score">0</span></div>
+  <div class="box"><small>VITESSE</small><span id="speed">55</span> <span style="font-size:12px">km/h</span></div>
+  <div class="box"><small>PIÈCES</small><span id="coins">0</span></div>
+</div>
+
+<div id="overlay">
+  <div class="card">
+    <h1>SUBWAY <span>RUN</span></h1>
+    <p>Roule sous les pièces pour les éviter ! Traverse rayée et barrière orange — ↑ ↓ ↑ pour rebondir. Passe aussi en roulade sous les rayures et les chevrons.</p>
+    <div class="keys">
+      <b>← →</b><span>ou Q / D : changer de voie</span>
+      <b>↑ / Espace</b><span>ou Z : sauter</span>
+      <b>↓ / S</b><span>atterrir ou rouler</span>
+      <b>Mobile</b><span>glisse le doigt dans la direction voulue</span>
+    </div>
+    <p id="result"></p>
+    <button id="playBtn">JOUER</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Constantes (unités du jeu d'origine : 1 unité = 0,13 m) ----------
+const U = 0.13;
+const LANE = 20 * U;               // 2,6 m entre deux voies
+const LANES = [-LANE, 0, LANE];
+const GRAVITY = 200 * U;           // 26 m/s²
+const JUMP_V = 11.63;              // saut de 2,6 m de haut (0,89 s en l'air)
+const ROLL_TIME = 0.6;             // durée de la roulade
+const LANE_TIME = 0.27;            // traversée d'une voie, en ligne droite
+const PLAYER_H = 9.2 * U;          // 1,2 m : boîte du joueur debout
+const ROLL_H = 4.5 * U;            // 0,585 m : boîte du joueur en roulade
+const FENCE_X=5.64, SIDE_RADIUS=.28;
+const PLAYER_HALF = 0.3;
+const SPEED_START=55/3.6, SPEED_MAX=100/3.6;
+const MAX_SPEED_DISTANCE=18000;
+function speedAt(distance){
+  const progress=Math.max(0,Math.min(1,distance/MAX_SPEED_DISTANCE));
+  return Math.min(SPEED_MAX,SPEED_START+(SPEED_MAX-SPEED_START)*progress);
+}
+function scoreFor(r){return Math.floor(r.distance*30)+r.coins*10;}
+const TRAIN_W = 10.2 * U;          // demi-largeur d'une rame : 1,33 m
+const TRAIN_H = 28.6 * U;          // hauteur du toit : 3,72 m
+const TRAIN_LEN = 16.2;            // deux voitures de 7,8 m
+function barrierOffset(speed){return TRAIN_LEN/2+PLAYER_HALF+.52*speed}
+const COIN_STEP=6, PICK_X=.43, PICK_Z=.34, PICK_Y=.49;
+function collects(r,c){
+  if(r.rolling||c.taken)return false;
+  const dx=(c.x-r.x)/PICK_X, dy=(c.y-r.y-.95)/PICK_Y;
+  return Math.abs(c.z)<PICK_Z && dx*dx+dy*dy<1;
+}
+const SPAWN_Z = -140;
+
+// ---------- Renderer / scène ----------
+const canvas = document.getElementById('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+// Ambiance japonaise : ciel rose et brouillard rose clair
+const SKY = 0xf7dbe8;
+scene.background = new THREE.Color(SKY);
+scene.fog = new THREE.Fog(0xffe4d3, 32, 148);
+
+// Caméra type Subway Surfers : 4,75 m de haut, 5,75 m derrière le coureur, inclinée de 20° vers le bas.
+// Cadrage visé : horizon vers 17 % du haut (≈ 1/3 en portrait), tête du coureur à ~60 %, pieds à ~82 %.
+const CAM = { back: 5.75, height: 4.75, pitch: 20 * Math.PI / 180, speedX: 32, speedY: 13 };
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 500);
+let camX = 0, camY = CAM.height;
+let pullback=0;
+function aimCamera() {
+  const L = 12;
+  camera.position.set(camX, camY+pullback*.35, CAM.back+pullback);
+  camera.lookAt(camX, camY+pullback*.35 - Math.sin(CAM.pitch) * L, CAM.back+pullback - Math.cos(CAM.pitch) * L);
+}
+aimCamera();
+
+function onResize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const aspect = w / h;
+  camera.aspect = aspect;
+  // paysage : 58° vertical (≈ 89° horizontal en 16:9). Portrait : on élargit pour garder ~58° horizontal.
+  camera.fov = aspect >= 1 ? 58
+    : Math.min(100, 2 * Math.atan(Math.tan(34 * Math.PI / 180) / aspect) * 180 / Math.PI);
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+onResize();
+
+// ---------- Lumières ----------
+scene.add(new THREE.HemisphereLight(0xfff4e3, 0x9693a2, 1.32));
+const sun = new THREE.DirectionalLight(0xffe6c1, 2.55);
+sun.position.set(23, 24, -13);
+sun.target.position.set(0, 0, -35);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 60, bottom: -60, near: 1, far: 140 });
+sun.shadow.bias = -0.0006;
+scene.add(sun, sun.target);
+// lumière d'appoint côté caméra : le dos du ninja (sa face visible) reste lisible
+const fill = new THREE.DirectionalLight(0xfff4ec, 0.85);
+fill.position.set(-5, 7, 12);
+scene.add(fill);
+
+// ---------- Matériaux ----------
+const M = {
+  ground: new THREE.MeshLambertMaterial({ color: 0x7fa85c }),
+  ballast: new THREE.MeshLambertMaterial({ color: 0x8a8f98 }),
+  sleeper: new THREE.MeshLambertMaterial({ color: 0x5a4636 }),
+  rail: new THREE.MeshStandardMaterial({ color: 0xaeb6c2, metalness: 0.6, roughness: 0.35 }),
+  barrier: new THREE.MeshLambertMaterial({ color: 0xff8c1a }),
+  stripe: new THREE.MeshLambertMaterial({ color: 0xf5f5f5 }),
+  sign: new THREE.MeshLambertMaterial({color:0x202236}),
+  beacon: new THREE.MeshBasicMaterial({color:0xffe055}),
+  gate: new THREE.MeshLambertMaterial({ color: 0xd93b3b }),
+  gateStripe: new THREE.MeshLambertMaterial({ color: 0xf5f5f5 }),
+  post: new THREE.MeshLambertMaterial({ color: 0x4a5160 }),
+  coin: new THREE.MeshStandardMaterial({ color: 0xffd21f, metalness: 0.8, roughness: 0.25, emissive: 0x6b4a00 }),
+};
+
+// ---------- Décor fixe ----------
+﻿// Panorama lointain, fixe à l'horizon.
+function skyView(){
+  const el=document.createElement('canvas');el.width=2048;el.height=1024;
+  const c=el.getContext('2d');
+  const g=c.createLinearGradient(0,0,0,420);
+  g.addColorStop(0,'#77b6da');g.addColorStop(.31,'#c6e1ea');g.addColorStop(.55,'#ffebcc');g.addColorStop(1,'#eadbce');
+  c.fillStyle=g;c.fillRect(0,0,2048,1024);
+  c.save();c.translate(1310,119);c.scale(2*innerHeight/innerWidth,1);c.translate(-1310,-119);
+  const glow=c.createRadialGradient(1310,119,12,1310,119,210);
+  glow.addColorStop(0,'#fffde8');glow.addColorStop(.09,'#fffceb');glow.addColorStop(.1,'#fff6cbcc');glow.addColorStop(1,'#ffd3ab00');
+  c.fillStyle=glow;c.fillRect(0,0,2048,450);c.restore();
+  function ridge(f,col){
+    c.fillStyle=col;c.beginPath();c.moveTo(0,440);
+    for(let i=0;i<=2048;i+=2)c.lineTo(i,f(i));
+    c.lineTo(2048,440);c.fill();
+  }
+  const summit=x=>60+Math.pow(Math.max(0,Math.abs(x-680)-26),.77)*2.1+Math.sin(x*.15)*1.3;
+  ridge(summit,'#8399b2');
+  c.save();c.clip();
+  for(let i=0;i<96;i++){
+    const x=765+i*2.7;
+    c.fillStyle=i%3?'#7186a24d':'#fff2e452';c.beginPath();c.moveTo(x,75);
+    c.lineTo(x+(x-680)*2.1,250);c.lineTo(x+(x-680)*2.1+22,250);c.fill();
+  }
+  c.fillStyle='#fffbef';c.beginPath();c.moveTo(600,0);
+  for(let x=600;x<1220;x+=3)c.lineTo(x,112+8*Math.sin(x*.21)+5*Math.sin(x*.73)+9*Math.sin(x*.11));
+  c.lineTo(1220,0);c.fill();c.restore();
+  for(let j=0;j<3;j++)ridge(x=>150+j*27+16*Math.sin(x*.012+j*2)+7*Math.cos(x*.033)+2*Math.sin(x*1.6)+4*Math.cos(x*.075),['#99afbc','#809eaa','#678a8d'][j]);
+  const m=c.createLinearGradient(0,120,0,330);m.addColorStop(0,'#ffebd500');m.addColorStop(1,'#ffe4d3');
+  c.fillStyle=m;c.fillRect(0,120,2048,410);
+  const tex=new THREE.CanvasTexture(el);tex.colorSpace=THREE.SRGBColorSpace;
+  scene.background=tex;
+}
+skyView();
+function terrainTexture(kind){
+  const el=document.createElement('canvas');el.width=el.height=512;
+  const c=el.getContext('2d'),grass=kind==='grass',wood=kind==='wood';
+  c.fillStyle=grass?'#718458':wood?'#795443':'#78706a';c.fillRect(0,0,512,512);
+  let seed=501;const rand=()=>((seed=seed*16807%2147483647)/2147483647);
+  for(let i=0;i<(grass?36000:wood?4100:10000);i++){
+    const x=rand()*512,y=rand()*512;
+    c.fillStyle=rand()<.52?'rgba(26,23,29,.26)':'rgba(255,235,202,.29)';
+    if(wood)c.fillRect(x,y,rand()*95,rand()*2);
+    else if(grass)c.fillRect(x,y,1+rand()*2,rand()*7);
+    else{
+      const k=2+rand()*5;c.beginPath();c.moveTo(x-k,y);c.lineTo(x,y-k);c.lineTo(x+k,y-1);c.lineTo(x+2,y+k*.6);c.fill();
+    }
+  }
+  const tex=new THREE.CanvasTexture(el);tex.wrapS=tex.wrapT=THREE.RepeatWrapping;
+  tex.colorSpace=THREE.SRGBColorSpace;tex.anisotropy=4;return tex;
+}
+M.ground.color.setHex(0xffffff);M.ground.map=terrainTexture('grass');M.ground.map.repeat.set(20,320/6);
+M.ballast.color.setHex(0xffffff);M.ballast.map=terrainTexture('stone');M.ballast.map.repeat.set(1,260/2.2);
+M.sleeper.color.setHex(0xdac6ae);M.sleeper.map=terrainTexture('wood');
+
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(120, 320), M.ground);
+ground.rotation.x = -Math.PI / 2;
+ground.position.set(0, 0, -120);
+ground.receiveShadow = true;
+scene.add(ground);
+
+
+function strip(width,height,material,offsets){
+  const geo=new THREE.BoxGeometry(width,height,260);
+  for(const x of offsets){
+    const m=new THREE.Mesh(geo,material);
+    m.position.set(x,height/2+(material===M.rail ? .06 : 0),-100);
+    m.receiveShadow=true;
+    scene.add(m);
+  }
+}
+strip(2.2,.06,M.ballast,LANES);
+strip(.12,.16,M.rail,LANES.flatMap(x=>[x-.7,x+.7]));
+const SLEEPER_COUNT=94, SLEEPER_STEP=2, SLEEPER_SPAN=SLEEPER_COUNT*SLEEPER_STEP;
+const sleeperGeo=new THREE.BoxGeometry(2.3,.08,.55);
+const sleepers=new THREE.InstancedMesh(sleeperGeo,M.sleeper,SLEEPER_COUNT*3);
+for(let i=0;i<SLEEPER_COUNT;i++)for(let lane=0;lane<3;lane++){
+  sleepers.setMatrixAt(i*3+lane,new THREE.Matrix4().makeTranslation(LANES[lane],.075,10-i*SLEEPER_STEP));
+}
+sleepers.receiveShadow=true;
+scene.add(sleepers);
+
+// ---------- Décor japonais (portage de JapaneseMapGenerator.cs) ----------
+// Cerisiers sakura, bambous, torii, lanternes, lanternes de pierre, pagodes, clôtures,
+// bassins koï, statues, bannières, pierres et pétales qui tombent.
+// Des segments de 50 m sont générés devant le joueur, puis défilent et sont détruits derrière lui.
+const JP = {
+  segLen: 50,
+  sideDist: 7.55,             // distance des côtés de la voie
+  far: -190,                 // on génère jusqu'à cette distance devant le joueur
+  sakuraDensity: 0.8,        // 8 cerisiers par segment
+  architectureDensity: 0.3,
+  decorationDensity: 0.5,
+};
+const JP_M = {
+  trunk: new THREE.MeshLambertMaterial({ color: 0x6b4a3c }),
+  blossom: [0xffb3d4, 0xff9cc6, 0xffc9e0].map(c => new THREE.MeshLambertMaterial({ color: c })),
+  bamboo: new THREE.MeshLambertMaterial({ color: 0x6aa84f }),
+  leaf: new THREE.MeshLambertMaterial({ color: 0x4f8f3a }),
+  red: new THREE.MeshLambertMaterial({ color: 0xd13a2e }),
+  redDark: new THREE.MeshLambertMaterial({ color: 0x9c2b22 }),
+  roof: new THREE.MeshLambertMaterial({ color: 0x56403c }),
+  wood: new THREE.MeshLambertMaterial({ color: 0x8a6242 }),
+  stone: new THREE.MeshLambertMaterial({ color: 0x9b9b94 }),
+  stoneDark: new THREE.MeshLambertMaterial({ color: 0x77776f }),
+  cream: new THREE.MeshLambertMaterial({ color: 0xf2e4c9 }),
+  glow: new THREE.MeshBasicMaterial({ color: 0xffd68a }),
+  glowRed: new THREE.MeshBasicMaterial({ color: 0xff7a4d }),
+  water: new THREE.MeshLambertMaterial({ color: 0x55a9d6 }),
+  koi: new THREE.MeshLambertMaterial({ color: 0xff8a3d }),
+  banner: [0xc0392b, 0x2e6da4, 0xf4f1e4].map(c => new THREE.MeshLambertMaterial({ color: c })),
+};
+const JP_G = {
+  trunk: new THREE.CylinderGeometry(0.16, 0.28, 2.2, 8),
+  blob: new THREE.SphereGeometry(1, 8, 6),
+  bamboo: new THREE.CylinderGeometry(0.055, 0.07, 1, 6),
+  post: new THREE.CylinderGeometry(0.1, 0.13, 1, 8),
+  beam: new THREE.BoxGeometry(1, 1, 1),
+  rock: new THREE.DodecahedronGeometry(0.4, 0),
+  disc: new THREE.CylinderGeometry(1, 1, 1, 16),
+  cone: new THREE.ConeGeometry(1, 1, 4),
+  ball: new THREE.SphereGeometry(0.3, 10, 8),
+  body: new THREE.CapsuleGeometry(0.4, 0.9, 4, 10),
+};
+
+﻿// Maisons de bois, clôtures et poteaux de la ligne.
+const village=new THREE.Group();scene.add(village);
+const scenery=new Map(),unitBlock=new THREE.BoxGeometry(),temp=new THREE.Object3D();
+function block(mat,x,y,z,w,h,d,angle=0){
+  temp.position.set(x,y,z);temp.scale.set(w,h,d);temp.rotation.set(0,0,angle);temp.updateMatrix();
+  if(!scenery.has(mat))scenery.set(mat,[]);
+  scenery.get(mat).push(temp.matrix.clone());
+}
+const slate=new THREE.MeshLambertMaterial({color:0x344354}),glass=new THREE.MeshLambertMaterial({color:0xe9b777});
+for(const s of [-1,1]){
+  const x=s*FENCE_X;
+  // Accotement praticable jusqu’au socle de la clôture.
+  block(JP_M.stone,s*4.64,.035,-128,1.68,.07,336);
+  block(JP_M.cream,s*3.92,.074,-128,.075,.008,336);
+  for(let i=0;i<110;i++)block(JP_M.stoneDark,s*4.64,.072,37-i*3,1.68,.006,.025);
+  block(JP_M.stoneDark,x,.17,-128,.32,.34,336);
+  for(const y of [.48,.91])block(JP_M.wood,x,y,-128,.09,.095,336);
+  for(let i=0;i<110;i++)block(JP_M.wood,x, .6,37-i*3,.13,1.05,.14);
+  for(let i=0;i<14;i++){
+    const z=34-24*i;
+    block(slate,s*5.96,3.8,z,.16,7.6,.18);
+    block(slate,s*5.63,7,z,.98,.12,.15);
+    block(JP_M.cream,s*5.28,7.2,z,.2,.34,.19);
+    block(slate,s*5.66,6.62,z,.09,.96,.09,s*.64);
+  }
+  block(slate,s*5.28,7.37,-128,.035,.035,336);
+  for(let i=0;i<18;i++){
+    const z=31-18*i, x=s*(16+i%4*1.5), h=4.2+(i*7%4)*.57;
+    block(JP_M.cream,x,h/2,z,7,h,10);
+    for(const k of [-1,1])block(slate,x+k*2,h+.68,z,4.6,.32,11,-k*.39);
+    for(const k of [-3,-1,1,3])block(JP_M.wood,x+k,h/2,z+5.05,.14,h,.15);
+    for(const k of [-2,0,2]){
+      block(slate,x+k,h-1.42,z+5.06,1.52,1.52,.1);
+      block(JP_M.wood,x+k,h-1.42,z+5.15,.09,1.52,.09);
+      block(JP_M.wood,x+k,1,z+5.04,1.86,2,.14);
+    }
+    block(slate,x,2.1,z+5.2,7.6,.18,1.2);
+    block(slate,x,h+1.55,z,.37,.37,11.35);
+    for(const k of [-4,-2,0,2,4]){
+      block(JP_M.wood,x-s*3.53,h/2,z+k,.17,h,.18);
+      if(k<4)block((i%4+k)%3?slate:glass,x-s*3.54,h-1.6,z+k+1,.13,1.63,1.54);
+    }
+    block(JP_M.wood,x-s*3.56,h-2.57,z,.22,.2,10.3);
+    block(slate,x-s*3.9,2.08,z,1.24,.15,10.65,s*.29);
+  }
+}
+for(const [mat,parts] of scenery){
+  const batch=new THREE.InstancedMesh(unitBlock,mat,parts.length);
+  parts.forEach((matrix,i)=>batch.setMatrixAt(i,matrix));
+  batch.castShadow=true;batch.receiveShadow=true;village.add(batch);
+}
+
+
+const jpProps = [];
+let jpCursorZ = 0;   // début du prochain segment à générer (le décor existe de jpCursorZ vers +z)
+
+function jpPart(parent, geo, mat, x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1, ry = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.rotation.y = ry;
+  parent.add(m);
+  return m;
+}
+function jpAdd(g, z) {
+  g.position.z = z;
+  scene.add(g);
+  jpProps.push(g);
+  return g;
+}
+
+// Cerisier sakura : tronc + 4 masses de fleurs roses
+function addSakura(x, z, s) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.trunk, JP_M.trunk, 0, 1.1 * s, 0, s, s, s).castShadow = true;
+  for(let k=0;k<5;k++){
+    const angle=k*2.39;
+    const branch=jpPart(g,JP_G.trunk,JP_M.trunk,Math.sin(angle)*.58*s,2.1*s,Math.cos(angle)*.58*s,.38*s,.91*s,.38*s);
+    branch.rotation.order='YXZ';branch.rotation.y=angle;branch.rotation.x=.93;
+  }
+  const mat = JP_M.blossom[Math.floor(Math.random() * 3)];
+  for (const [dx, dy, dz, r] of [[0, 3.0, 0, 1.65], [0.95, 2.5, 0.35, 1.15], [-0.85, 2.6, -0.4, 1.2], [0.1, 3.75, -0.5, 1.0]]) {
+    const b = jpPart(g, JP_G.blob, mat, dx * s, dy * s, dz * s, r * s, r * s * 0.82, r * s);
+    b.castShadow = true;
+    for(let k=0;k<7;k++){
+      const angle=k*2.4+dy,rad=r*s;
+      jpPart(g,JP_G.blob,JP_M.blossom[k%3],dx*s+Math.sin(angle)*rad*.82,dy*s+Math.cos(k*11)*rad*.35,dz*s+Math.cos(angle)*rad*.82,.51*rad,.39*rad,.49*rad);
+    }
+  }
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Bosquet de bambous
+function addBamboo(x, z, n) {
+  const g = new THREE.Group();
+  for (let i = 0; i < n; i++) {
+    const h = 3.2 + Math.random() * 2.2;
+    const ox = (Math.random() - 0.5) * 1.0, oz = (Math.random() - 0.5) * 1.0;
+    const c = jpPart(g, JP_G.bamboo, JP_M.bamboo, ox, h / 2, oz, 1, h, 1);
+    c.rotation.z = (Math.random() - 0.5) * 0.1;
+    jpPart(g, JP_G.blob, JP_M.leaf, ox - c.rotation.z * h * 0.5, h + 0.05, oz, 0.5, 0.32, 0.5);
+  }
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Portail torii rouge, tourné vers la voie
+function addTorii(x, z) {
+  const g = new THREE.Group();
+  for (const dz of [-1.15, 1.15]) jpPart(g, JP_G.post, JP_M.red, 0, 2.0, dz, 1.9, 4.0, 1.9);
+  jpPart(g, JP_G.beam, JP_M.red, 0, 4.12, 0, 0.34, 0.3, 3.3);
+  jpPart(g, JP_G.beam, JP_M.roof, 0, 4.34, 0, 0.46, 0.14, 3.7);
+  jpPart(g, JP_G.beam, JP_M.red, 0, 3.3, 0, 0.26, 0.22, 2.9);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Lanterne japonaise sur mât
+function addLantern(x, z) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.post, JP_M.wood, 0, 1.1, 0, 0.7, 2.2, 0.7);
+  jpPart(g, JP_G.blob, JP_M.glowRed, 0, 2.5, 0, 0.27, 0.36, 0.27);
+  jpPart(g, JP_G.beam, JP_M.roof, 0, 2.86, 0, 0.36, 0.1, 0.36);
+  jpPart(g, JP_G.beam, JP_M.roof, 0, 2.16, 0, 0.36, 0.1, 0.36);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Lanterne de pierre
+function addStoneLantern(x, z) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.post, JP_M.stoneDark, 0, 0.12, 0, 3.0, 0.25, 3.0);
+  jpPart(g, JP_G.post, JP_M.stone, 0, 0.65, 0, 1.0, 0.85, 1.0);
+  jpPart(g, JP_G.beam, JP_M.stone, 0, 1.12, 0, 0.52, 0.12, 0.52);
+  jpPart(g, JP_G.beam, JP_M.glow, 0, 1.36, 0, 0.34, 0.34, 0.34);
+  jpPart(g, JP_G.cone, JP_M.stoneDark, 0, 1.7, 0, 0.55, 0.34, 0.55, Math.PI / 4);
+  jpPart(g, JP_G.ball, JP_M.stone, 0, 1.98, 0, 0.32, 0.32, 0.32);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Pagode à trois niveaux
+function addPagoda(x, z, s) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.beam, JP_M.stoneDark, 0, 0.2, 0, 4.8, 0.4, 4.8);
+  jpPart(g, JP_G.beam, JP_M.cream, 0, 1.7, 0, 3.4, 2.6, 3.4);
+  jpPart(g, JP_G.cone, JP_M.roof, 0, 3.55, 0, 3.15, 1.3, 3.15, Math.PI / 4);
+  jpPart(g, JP_G.beam, JP_M.cream, 0, 4.65, 0, 2.3, 1.4, 2.3);
+  jpPart(g, JP_G.cone, JP_M.roof, 0, 5.85, 0, 2.35, 1.0, 2.35, Math.PI / 4);
+  jpPart(g, JP_G.beam, JP_M.red, 0, 6.75, 0, 0.22, 1.0, 0.22);
+  jpPart(g, JP_G.beam, JP_M.redDark, 0, 1.3, 1.72, 1.1, 1.8, 0.1);
+  g.scale.setScalar(s);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Clôture en bois le long de la voie
+function addFence(x, z, len) {
+  const g = new THREE.Group();
+  for (const y of [0.5, 1.05]) jpPart(g, JP_G.beam, JP_M.wood, 0, y, 0, 0.1, 0.12, len);
+  const n = Math.round(len / 1.6);
+  for (let i = 0; i <= n; i++) jpPart(g, JP_G.beam, JP_M.wood, 0, 0.7, -len / 2 + (len / n) * i, 0.16, 1.4, 0.16);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Bassin à carpes koï entouré de pierres
+function addPond(x, z, s) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.disc, JP_M.water, 0, 0.05, 0, 2.4, 0.06, 1.6);
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2;
+    jpPart(g, JP_G.rock, JP_M.stone, Math.cos(a) * 2.5, 0.12, Math.sin(a) * 1.7, 0.55, 0.35, 0.55, a);
+  }
+  for (const [kx, kz, kr] of [[-0.7, 0.3, 0.5], [0.6, -0.35, -0.3], [0.2, 0.55, 2.2]]) {
+    jpPart(g, JP_G.blob, JP_M.koi, kx, 0.1, kz, 0.42, 0.07, 0.14, kr);
+  }
+  g.scale.setScalar(s);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Statue sur socle
+function addStatue(x, z) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.beam, JP_M.stoneDark, 0, 0.3, 0, 1.1, 0.6, 1.1);
+  jpPart(g, JP_G.body, JP_M.stone, 0, 1.4, 0);
+  jpPart(g, JP_G.ball, JP_M.stone, 0, 2.42, 0, 1.1, 1.1, 1.1);
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Bannière sur mât (le tissu ondule dans le vent)
+function addBanner(x, z) {
+  const g = new THREE.Group();
+  jpPart(g, JP_G.post, JP_M.wood, 0, 1.7, 0, 0.55, 3.4, 0.55);
+  const flag = jpPart(g, JP_G.beam, JP_M.banner[Math.floor(Math.random() * 3)], 0.06, 2.55, 0.55, 0.04, 1.25, 0.95);
+  g.userData.sway = flag;
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Pierres décoratives (jardin zen)
+function addRocks(x, z, n) {
+  const g = new THREE.Group();
+  for (let i = 0; i < n; i++) {
+    const m = jpPart(g, JP_G.rock, JP_M.stone, (Math.random() - 0.5) * 2.4, 0.15, (Math.random() - 0.5) * 3,
+      0.8 + Math.random(), 0.6 + Math.random() * 0.5, 0.8 + Math.random(), Math.random() * 3);
+    m.castShadow = true;
+  }
+  g.position.x = x;
+  jpAdd(g, z);
+}
+
+// Un segment de 50 m : densités et tirages repris de JapaneseMapGenerator.cs
+function jpSegment(z0) {
+  const firstProp=jpProps.length;
+  const R = Math.random;
+  // 1. cerisiers (élément principal), alternés gauche/droite
+  const trees = Math.round(JP.sakuraDensity * 10);
+  for (let i = 0; i < trees; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    addSakura(side * (JP.sideDist + R() * 5), z0 + R() * JP.segLen, 0.85 + R() * 0.45);
+  }
+  // 2. bambous
+  if (R() > 0.5) {
+    const n = 2 + Math.floor(R() * 3);
+    for (let i = 0; i < n; i++) {
+      addBamboo((R() > 0.5 ? -1 : 1) * (JP.sideDist + 2 + R() * 6), z0 + R() * JP.segLen, 3 + Math.floor(R() * 3));
+    }
+  }
+  // 3. architecture
+  if (R() < JP.architectureDensity) {
+    const c = Math.floor(R() * 6);
+    if (c === 0) addTorii((R() > 0.5 ? 1 : -1) * (JP.sideDist + 2), z0 + JP.segLen / 2);
+    else if (c === 1) for (let i = 0; i < 4; i++) addLantern((i % 2 === 0 ? -1 : 1) * (JP.sideDist - 1), z0 + (i >> 1) * JP.segLen / 2);
+    else if (c === 2) addPagoda((R() > 0.5 ? 1 : -1) * (JP.sideDist + 8), z0 + JP.segLen / 2, 1.15);
+    else if (c === 3) { const n = 2 + Math.floor(R() * 2); for (let i = 0; i < n; i++) addStoneLantern((i % 2 === 0 ? -1 : 1) * (JP.sideDist + R() * 3), z0 + i * JP.segLen / n); }
+    else if (c === 4) { const side = R() > 0.5 ? 1 : -1; for (let i = 0; i < 5; i++) addFence(side * (JP.sideDist + 4), z0 + i * 10, 9.6); }
+    else addLantern((R() > 0.5 ? 1 : -1) * (JP.sideDist - 1), z0 + JP.segLen / 2);
+  }
+  // 4. décorations
+  if (R() < JP.decorationDensity) {
+    if (R() > 0.5) addRocks((R() > 0.5 ? 1 : -1) * (JP.sideDist + R() * 5), z0 + R() * JP.segLen, 2 + Math.floor(R() * 4));
+    if (R() > 0.8) addPond((R() > 0.5 ? 1 : -1) * (JP.sideDist + 6), z0 + JP.segLen / 2, 1);
+    if (R() > 0.7) addStatue((R() > 0.5 ? 1 : -1) * (JP.sideDist + 3), z0 + JP.segLen / 2);
+    if (R() > 0.6) { const n = 2 + Math.floor(R() * 2); for (let i = 0; i < n; i++) addBanner((i % 2 === 0 ? -1 : 1) * (JP.sideDist - 0.5), z0 + i * JP.segLen / n); }
+  }
+
+  // Regrouper les arbres de chaque segment. Les drapeaux restent animés.
+  const pools=new Map(), cluster=new THREE.Group();
+  for(let i=jpProps.length-1;i>=firstProp;i--){
+    const g=jpProps[i],geo=g.children[0]?.geometry;
+    if(geo!==JP_G.trunk && geo!==JP_G.bamboo)continue;
+    g.position.z-=z0;g.updateMatrixWorld(true);
+    for(const m of g.children){
+      const key=m.geometry.id+'-'+m.material.id;
+      if(!pools.has(key))pools.set(key,[]);
+      pools.get(key).push(m);
+    }
+    scene.remove(g);jpProps.splice(i,1);
+  }
+  for(const parts of pools.values()){
+    const src=parts[0], batch=new THREE.InstancedMesh(src.geometry,src.material,parts.length);
+    batch.castShadow=src.castShadow;
+    parts.forEach((m,i)=>batch.setMatrixAt(i,m.matrixWorld));
+    cluster.add(batch);
+  }
+  if(cluster.children.length){cluster.userData.batch=true;jpAdd(cluster,z0);}
+}
+function releaseProp(p){
+  if(p.userData.batch)for(const m of p.children)m.dispose();
+  scene.remove(p);
+}
+
+function jpReset() {
+  for (const p of jpProps) releaseProp(p);
+  jpProps.length = 0;
+  jpCursorZ = -30;
+  while (jpCursorZ > JP.far) {
+    jpSegment(jpCursorZ);
+    jpCursorZ -= JP.segLen;
+  }
+}
+
+// Pétales de cerisier : particules autour du joueur
+const PETALS = 240;
+const petalGeo = new THREE.BufferGeometry();
+const petalArr = new Float32Array(PETALS * 3);
+const petalMove = [];
+for (let i = 0; i < PETALS; i++) {
+  petalArr[i * 3] = -11 + Math.random() * 22;
+  petalArr[i * 3 + 1] = 0.4 + Math.random() * 9;
+  petalArr[i * 3 + 2] = -50 + Math.random() * 60;
+  petalMove.push({ vy: 0.5 + Math.random() * 0.8, phase: Math.random() * 6.28, sway: 0.3 + Math.random() * 0.5 });
+}
+petalGeo.setAttribute('position', new THREE.BufferAttribute(petalArr, 3));
+const petalTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffc4de';
+  ctx.beginPath();
+  ctx.ellipse(16, 16, 13, 7, 0.6, 0, Math.PI * 2);
+  ctx.fill();
+  return new THREE.CanvasTexture(c);
+})();
+const petalPoints = new THREE.Points(petalGeo, new THREE.PointsMaterial({
+  map: petalTex, size: 0.24, transparent: true, depthWrite: false, opacity: 0.95,
+}));
+petalPoints.frustumCulled = false;
+scene.add(petalPoints);
+
+function updatePetals(dt, scroll, t) {
+  for (let i = 0; i < PETALS; i++) {
+    const k = i * 3, d = petalMove[i];
+    petalArr[k] += Math.sin(t * 1.6 + d.phase) * d.sway * dt;
+    petalArr[k + 1] -= d.vy * dt;
+    petalArr[k + 2] += scroll;
+    if (petalArr[k + 1] < 0.05) petalArr[k + 1] += 9;
+    if (petalArr[k + 2] > 9) {
+      petalArr[k + 2] -= 59;
+      petalArr[k] = -11 + Math.random() * 22;
+    }
+  }
+  petalGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- Joueur : le ninja (1,88 m, proportions du personnage d'origine) ----------
+const NM = {
+  hood: new THREE.MeshLambertMaterial({ color: 0x3a322c }),
+  gi: new THREE.MeshLambertMaterial({ color: 0x3f3630 }),
+  giDark: new THREE.MeshLambertMaterial({ color: 0x1f1a17 }),
+  pants: new THREE.MeshLambertMaterial({ color: 0x2a2421 }),
+  wrap: new THREE.MeshLambertMaterial({ color: 0x4a4038 }),
+  wrapDark: new THREE.MeshLambertMaterial({ color: 0x27211d }),
+  skin: new THREE.MeshLambertMaterial({ color: 0xe9a45a }),
+  belt: new THREE.MeshLambertMaterial({ color: 0xc92026 }),
+  eye: new THREE.MeshLambertMaterial({ color: 0xf6f1e4 }),
+  black: new THREE.MeshLambertMaterial({ color: 0x15110f }),
+  sole: new THREE.MeshLambertMaterial({ color: 0xb32424 }),
+  strap: new THREE.MeshLambertMaterial({ color: 0x40352c }),
+};
+
+// player (x, y, z) > spin (pivot de la roulade) > rig (corps) > upperPivot (buste, tête, bras)
+const player = new THREE.Group();
+const spin = new THREE.Group();
+const rig = new THREE.Group();
+
+spin.add(rig);
+scene.add(player);
+
+function piece(parent, geo, mat, x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// --- jambes : hanche (0,60) > genou (0,30) > cheville (0)
+const legs = [], knees = [], feet = [];
+for (const side of [-1, 1]) {
+  const hip = new THREE.Group();
+  hip.position.set(0.135 * side, 0.60, 0);
+  // pantalon bouffant
+  piece(hip, new THREE.CylinderGeometry(0.12, 0.155, 0.30, 16), NM.pants, 0, -0.13, 0);
+  piece(hip, new THREE.SphereGeometry(0.155, 16, 10), NM.pants, 0, -0.27, 0, 1, 0.62, 1);
+  const knee = new THREE.Group();
+  knee.position.set(0, -0.30, 0);
+  // tibia bandé
+  piece(knee, new THREE.CylinderGeometry(0.076, 0.06, 0.30, 14), NM.wrap, 0, -0.15, 0);
+  for (const yy of [-0.05, -0.11, -0.17, -0.23]) {
+    piece(knee, new THREE.CylinderGeometry(0.079, 0.073, 0.028, 14), NM.wrapDark, 0, yy, 0);
+  }
+  const foot = new THREE.Group();
+  foot.position.set(0, -0.30, 0);
+  // sandale : semelle rouge, pied, lanières
+  piece(foot, new THREE.BoxGeometry(0.20, 0.055, 0.42), NM.sole, 0, 0.028, -0.09);
+  piece(foot, new THREE.SphereGeometry(0.085, 14, 10), NM.skin, 0, 0.085, -0.11, 1, 0.8, 1.9);
+  piece(foot, new THREE.BoxGeometry(0.205, 0.05, 0.075), NM.strap, 0, 0.115, -0.18);
+  piece(foot, new THREE.BoxGeometry(0.205, 0.05, 0.075), NM.strap, 0, 0.10, 0.02);
+  knee.add(foot);
+  hip.add(knee);
+  rig.add(hip);
+  legs.push(hip); knees.push(knee); feet.push(foot);
+}
+
+// --- bassin, buste, ceinture
+const upperPivot = new THREE.Group();
+upperPivot.position.set(0, 0.62, 0);
+const upper = new THREE.Group();
+upper.position.set(0, -0.62, 0);
+upperPivot.add(upper);
+rig.add(upperPivot);
+
+piece(rig, new THREE.SphereGeometry(0.24, 16, 12), NM.pants, 0, 0.62, 0, 1, 0.72, 0.8);
+// gi : cylindre arrondi aux épaules
+piece(upper, new THREE.CylinderGeometry(0.25, 0.205, 0.60, 20), NM.gi, 0, 0.95, 0, 1, 1, 0.70);
+piece(upper, new THREE.SphereGeometry(0.25, 20, 10), NM.gi, 0, 1.23, 0, 1, 0.55, 0.70);
+// revers du gi
+const seam = piece(upper, new THREE.BoxGeometry(0.028, 0.50, 0.03), NM.giDark, 0.01, 0.97, -0.16);
+seam.rotation.x = 0.08;
+// col
+const collar = piece(upper, new THREE.TorusGeometry(0.135, 0.032, 8, 20), NM.giDark, 0, 1.27, 0);
+collar.rotation.x = Math.PI / 2;
+// ceinture rouge + nœud + pans
+const beltMesh = piece(upper, new THREE.TorusGeometry(0.222, 0.05, 10, 28), NM.belt, 0, 0.73, 0);
+beltMesh.scale.set(1, 0.68, 1);
+beltMesh.rotation.x = Math.PI / 2;
+piece(upper, new THREE.SphereGeometry(0.062, 12, 10), NM.belt, 0, 0.73, -0.2, 1, 0.9, 0.75);
+const tails = [];
+for (const side of [-1, 1]) {
+  const tail = new THREE.Group();
+  tail.position.set(0.05 * side, 0.72, -0.21);
+  piece(tail, new THREE.BoxGeometry(0.055, 0.28, 0.02), NM.belt, 0.02 * side, -0.14, 0);
+  upper.add(tail);
+  tails.push(tail);
+}
+
+// --- tête : capuche, fenêtre du visage, yeux, sourcils
+const headG = new THREE.Group();
+headG.position.set(0, 1.55, 0);
+upper.add(headG);
+piece(headG, new THREE.SphereGeometry(0.34, 24, 18), NM.hood, 0, 0, 0, 1, 1.0, 0.97);
+// fenêtre de peau sur l'avant, entre les sourcils et la cagoule
+piece(headG, new THREE.SphereGeometry(0.345, 18, 10, -Math.PI / 2 - 0.80, 1.60, 1.17, 0.62), NM.skin, 0, 0, 0);
+for (const side of [-1, 1]) {
+  piece(headG, new THREE.SphereGeometry(1, 12, 10), NM.eye, 0.10 * side, 0.02, -0.322, 0.066, 0.046, 0.022);
+  piece(headG, new THREE.SphereGeometry(1, 10, 8), NM.black, 0.10 * side, 0.016, -0.338, 0.026, 0.034, 0.016);
+  const brow = piece(headG, new THREE.CapsuleGeometry(0.023, 0.10, 4, 8), NM.black, 0.105 * side, 0.125, -0.297);
+  brow.rotation.z = Math.PI / 2 + 0.34 * side;
+  brow.rotation.y = -0.25 * side;
+}
+
+// --- bras : épaule (1,17) > coude (0,95) > main (0,73), manches et avant-bras bandés
+const arms = [], elbows = [];
+for (const side of [-1, 1]) {
+  const sh = new THREE.Group();
+  sh.position.set(0.29 * side, 1.17, 0);
+  piece(sh, new THREE.SphereGeometry(0.10, 14, 10), NM.gi, 0, 0, 0);
+  piece(sh, new THREE.CylinderGeometry(0.088, 0.075, 0.22, 14), NM.gi, 0, -0.12, 0);
+  const el = new THREE.Group();
+  el.position.set(0, -0.23, 0);
+  piece(el, new THREE.CylinderGeometry(0.072, 0.06, 0.20, 14), NM.wrap, 0, -0.09, 0);
+  for (const yy of [-0.03, -0.09, -0.15]) piece(el, new THREE.CylinderGeometry(0.077, 0.07, 0.028, 14), NM.wrapDark, 0, yy, 0);
+  piece(el, new THREE.SphereGeometry(0.088, 14, 10), NM.skin, 0, -0.225, 0, 0.95, 1.05, 0.95);
+  sh.add(el);
+  upper.add(sh);
+  arms.push(sh); elbows.push(el);
+}
+
+const G = {
+  barrierPanel: new THREE.BoxGeometry(1.9, 1.3, 0.22),
+  barrierStripe: new THREE.BoxGeometry(1.94, 0.22, 0.26),
+  barrierFoot: new THREE.BoxGeometry(0.14, 1.5, 0.5),
+  band: new THREE.BoxGeometry(2.06,.36,.28),
+  bandWhite: new THREE.BoxGeometry(.228,.36,.018),
+  beacon: new THREE.BoxGeometry(.13,.14,.18),
+  shoe: new THREE.BoxGeometry(.32,.13,.69),
+  gatePanel: new THREE.BoxGeometry(1.9, 1.95, 0.22),
+  gateTop: new THREE.BoxGeometry(1.9, 0.2, 0.26),
+  gatePost: new THREE.BoxGeometry(0.16, 3.3, 0.26),
+  coin: new THREE.CylinderGeometry(.34,.34,.085,24),
+  marker: new THREE.BoxGeometry(.4,.1,.036),
+};
+
+// ---------- État du jeu ----------
+let state = 'menu'; // 'menu' | 'playing' | 'over'
+let obstacles = [];
+let coins = [];
+let run = null;
+let spawnCursorZ = 0;
+let tGlobal = 0;
+
+const overlay = document.getElementById('overlay');
+const resultEl = document.getElementById('result');
+const speedEl=document.getElementById('speed');
+const scoreEl = document.getElementById('score');
+const coinsEl = document.getElementById('coins');
+const playBtn = document.getElementById('playBtn');
+const bestKey = 'subwayRunBest';
+
+function newRun() {
+  run = {
+    distance: 0,
+    coins: 0,
+    speed: SPEED_START,
+    lane: 1,
+    x: 0,
+    y: 0,
+    vy: 0,
+    onGround: true,
+    dropTarget:null, queuedJump:false, edgeTime:0,
+    rolling: false,
+    rollT: 0, rollQueued:false, roofTime:0,
+    runPhase: 0,
+    time: 0,
+    chase:0, stumble:0, retry:0, push:0, wallDir:0, wallLock:0, wallPause:0,
+  };
+}
+
+function clearWorld() {
+  for (const o of obstacles) scene.remove(o.mesh);
+  for (const c of coins) scene.remove(c.mesh);
+  obstacles = [];
+  coins = [];
+}
+
+function resetWorld() {
+  clearWorld();
+  newRun();
+  camX=0;camY=CAM.height;
+  guard.visible=false; warning.hidden=true; pullback=0;
+  player.position.set(0, 0, 0);
+  player.rotation.set(0,0,0);
+  jpReset();
+  // préremplissage : motifs d'obstacles devant le joueur
+  previousLane=1; sectionIndex=0;lastRoute=-1;
+  let z = -FIRST_ROW;
+  while (z > SPAWN_Z) {
+    z -= spawnSection(z);
+  }
+  spawnCursorZ = z;
+}
+
+// ---------- Création des obstacles ----------
+// Barrière basse (à sauter) : 1,625 m de haut, 2,1 m de large — valeurs du jeu d'origine
+function addLow(z, lane) {
+  const g = new THREE.Group();
+  const panel = new THREE.Mesh(G.barrierPanel, M.barrier);
+  panel.position.y = 0.9;
+  panel.castShadow = true;
+  const stripe = new THREE.Mesh(G.barrierStripe, M.stripe);
+  stripe.position.y = 1.42;
+  g.add(panel, stripe);
+  for(const s of [-1,1]){
+    const m=new THREE.Mesh(G.marker,M.stripe);
+    m.position.set(s*.16,.85,.132);m.rotation.z=-s*.55;g.add(m);
+  }
+  for (const dx of [-0.86, 0.86]) {
+    const foot = new THREE.Mesh(G.barrierFoot, M.post);
+    foot.position.set(dx, 0.75, 0);
+    g.add(foot);
+  }
+  g.position.set(LANES[lane], 0, z);
+  scene.add(g);
+  obstacles.push({ mesh: g, type: 'low', x: LANES[lane], z, halfW: 1.05, halfD: 0.3, minY: 0, maxY: 1.625 });
+}
+
+// Portique haut (à passer en roulade) : ouvert sous 1,105 m, panneau jusqu'à 3,1 m
+function warningBand(g,y,lights){
+  const rail=new THREE.Mesh(G.band,M.gate);
+  rail.position.y=y;rail.castShadow=true;g.add(rail);
+  for(let i=-3;i<=3;i+=2){
+    const white=new THREE.Mesh(G.bandWhite,M.stripe);
+    white.position.set(i*.229,y,.147);g.add(white);
+  }
+  for(const s of [-1,1]){
+    const shoe=new THREE.Mesh(G.shoe,M.sign);
+    shoe.position.set(s*.95,.075,0);g.add(shoe);
+    if(lights){
+      const lamp=new THREE.Mesh(G.beacon,M.beacon);
+      lamp.position.set(s*.95,y+.246,0);g.add(lamp);
+    }
+  }
+}
+function addHigh(z, lane) {
+  const g = new THREE.Group();
+  const panel = new THREE.Mesh(G.gatePanel, M.sign);
+  panel.position.y = 2.08;
+  panel.castShadow = true;
+
+  const top = new THREE.Mesh(G.gateTop, M.gateStripe);
+  top.position.y = 3.12;
+  g.add(panel, top);
+  warningBand(g,1.285,false);
+  for(const s of [-1,1])for(const y of [1.8,2.4]){
+    const m=new THREE.Mesh(G.marker,y>2?M.post:M.stripe);
+    m.position.set(s*.24,y,.132);m.scale.set(1.5,1.6,1);m.rotation.z=s*.55;g.add(m);
+  }
+  for (const dx of [-0.97, 0.97]) {
+    const post = new THREE.Mesh(G.gatePost, M.post);
+    post.position.set(dx, 1.65, 0);
+    post.castShadow = true;
+    g.add(post);
+  }
+  g.position.set(LANES[lane], 0, z);
+  scene.add(g);
+  obstacles.push({ mesh: g, type: 'high', x: LANES[lane], z, halfW: 1.05, halfD: 0.3, minY: 1.105, maxY: 3.1 });
+}
+
+// Rame de deux voitures : 2,65 m de large, 3,72 m de haut, 16,2 m de long
+const trainModels = [];
+const lines = [
+  ['#df344c','SAKURA','01'], ['#008d89','AOBA','02'],
+  ['#3466ca','FUJI','03'], ['#e87c13','HIKARI','04']
+];
+
+function makeTrain([color, name, number]) {
+  const group = new THREE.Group(), h = TRAIN_H - .35, len = TRAIN_LEN/2 - .16;
+  const ink = '#13243a', pearl = '#fff6df', steel = '#8193a6';
+  function paint(w, height, draw) {
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = height;
+    const c = canvas.getContext('2d');
+    function rect(fill,x,y,a,b,r=0) {
+      c.fillStyle = fill; c.beginPath(); c.roundRect(x,y,a,b,r); c.fill();
+    }
+    function label(str,x,y,size,fill) {
+      c.fillStyle=fill; c.font='900 '+size+'px Arial'; c.textAlign='center'; c.fillText(str,x,y);
+    }
+    const glass = c.createLinearGradient(0,100,0,320);
+    glass.addColorStop(0,'#5487a2'); glass.addColorStop(.64,'#20405e'); glass.addColorStop(1,ink);
+    draw(c,rect,label,glass);
+    const map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace; map.anisotropy=4;
+    return new THREE.MeshStandardMaterial({map, roughness:.46, alphaTest:.45, emissiveMap:map, emissive:0x555555});
+  }
+  const face = paint(400,520,(c,box,text,glass)=>{
+    box(pearl,0,0,400,520,42);
+    box(ink,10,12,380,315,40);
+    box(color,32,31,76,45,9); text(number,70,65,33,'white');
+    text(name,240,66,39,'#ffce68');
+    box(glass,25,90,350,213,22);
+    c.save(); c.clip(); c.transform(1,0,-.55,1,0,0);
+    box('#ffffff22',200,90,54,213); box('#ffffff22',265,90,13,213); c.restore();
+    box(ink,195,90,10,216);
+    box(color,0,340,400,77); box(color,0,425,400,9);
+    box(ink,34,457,332,58,19);
+    for(const x of [18,275]){
+      box(ink,x,349,107,57,20);
+      c.shadowColor='#ffe39c'; c.shadowBlur=15;
+      box('#fffbd7',x+11,361,85,22,10); c.shadowBlur=0;
+      box('#fca22d',x+25,389,57,6,3);
+    }
+    box(pearl,160,343,80,70,35);
+    c.save(); c.translate(200,378);
+    for(let i=0;i<5;i++){box(color,-7,-29,14,24,7); c.rotate(2*Math.PI/5)}
+    c.restore();
+    for(let y=467;y<510;y+=12) box(steel,59,y,282,4);
+  });
+  const side = paint(1200,512,(c,box,text,glass)=>{
+    box(pearl,0,0,1200,512);
+    box(color,0,35,1200,17); box(ink,0,92,1200,202);
+    box(color,0,335,1200,76); box(color,0,419,1200,9);
+    for(const x of [12,354,521,688,1030]){
+      box(glass,x,103,158,180,13);
+      box('#ffffff26',x+12,112,134,9,4);
+      box(ink,x,225,158,6);
+    }
+    for(const x of [180,855]){
+      box(steel,x,68,165,434,8);box(pearl,x+5,73,155,424,5);
+      box(color,x+5,335,155,76);box(color,x+5,419,155,9);
+      for(const dx of [13,89]) box(glass,x+dx,103,63,180,10);
+      box(ink,x+81,72,3,424);
+    }
+    text(name+'   /   '+number,600,390,44,'white');
+  });
+  const shell = new THREE.MeshStandardMaterial({color:pearl});
+  const dark = new THREE.MeshStandardMaterial({color:ink});
+  const silver = new THREE.MeshStandardMaterial({color:steel});
+  function part(geo,mat,x,y,z,ry=0){
+    const m=new THREE.Mesh(geo,mat);
+    m.position.set(x,y,z); m.rotation.y=ry; m.castShadow=true; m.receiveShadow=true;
+    group.add(m);
+  }
+  const shape=new THREE.Shape(), w=1.29, r=.28;
+  shape.moveTo(-w+r,0); shape.lineTo(w-r,0);
+  shape.quadraticCurveTo(w,0,w,r); shape.lineTo(w,h-r);
+  shape.quadraticCurveTo(w,h,w-r,h); shape.lineTo(-w+r,h);
+  shape.quadraticCurveTo(-w,h,-w,h-r); shape.lineTo(-w,r);
+  shape.quadraticCurveTo(-w,0,-w+r,0);
+  const car=new THREE.ExtrudeGeometry(shape,{depth:len,bevelEnabled:false,curveSegments:5});
+  const flank=new THREE.PlaneGeometry(len-.02,h);
+  const cab=new THREE.PlaneGeometry(2*w,h);
+  part(new THREE.BoxGeometry(2.16,h-.34,.36),dark,0,.35+h/2,0);
+  for(const s of [-1,1]){
+    const center=s*(len/2+.16);
+    part(car,shell,0,.35,center-len/2);
+    part(cab,face,0,.35+h/2,s*(TRAIN_LEN/2+.003),s<0?Math.PI:0);
+    for(const t of [-1,1]){
+      part(flank,side,t*1.293,.35+h/2,center,t*Math.PI/2);
+      part(new THREE.BoxGeometry(2.23,.48,1.52),dark,0,.28,center+t*2.35);
+      part(new THREE.BoxGeometry(1.48,.13,1.72),silver,0,TRAIN_H+.06,center+t*1.82);
+    }
+  }
+  return group;
+}
+
+function addTrain(z, lane, vx = 0) {
+  const index = Math.floor(Math.random()*lines.length);
+  const g = (trainModels[index] ??= makeTrain(lines[index])).clone();
+  g.position.set(LANES[lane], 0, z);
+  scene.add(g);
+  // vx ≠ 0 : la rame oscille d'une voie de chaque côté de sa voie de départ
+  obstacles.push({ mesh: g, type: 'train', x: LANES[lane], z, halfW: 1.3, halfD: TRAIN_LEN / 2, minY: 0, maxY: TRAIN_H, originX: LANES[lane], vx });
+}
+
+function addCoin(x, y, z) {
+  // Laisser les obstacles dégagés, même au-dessus de leur sommet.
+  for(const o of obstacles){
+    if(Math.abs(x-o.x)>o.halfW+.45+(o.vx?LANE:0))continue;
+    if(Math.abs(z-o.z)>o.halfD+1.6)continue;
+    if(o.type!=='train'||y<o.maxY+.45||o.vx)return;
+  }
+  const m = new THREE.Mesh(G.coin, M.coin);
+  m.rotation.x = Math.PI / 2;
+  m.position.set(x, y, z);
+  scene.add(m);
+  coins.push({ mesh: m, x, y, z, taken: false });
+}
+
+// Traverse ajourée, franchissable par-dessus ou par-dessous, au sol et sur le toit.
+function addDual(z,lane,base=0){
+  const g=new THREE.Group();
+  warningBand(g,1.24,true);
+  for(const x of [-.965,.965]){
+    const post=new THREE.Mesh(G.barrierFoot,M.post);
+    post.position.set(x,.53,0);post.scale.set(1,1.06/1.5,.58);g.add(post);
+  }
+  g.position.set(LANES[lane],base,z);
+  scene.add(g);
+  obstacles.push({ mesh: g, type: 'dual', x: LANES[lane], z, halfW: 1.05, halfD: 0.3, minY: base+1.06, maxY: base+1.42 });
+}
+
+// Parcours : catalogue fini, vérifié par verifier.cjs.
+const PATTERN_LEN=44, FIRST_ROW=45;
+let previousLane=1;
+function catalogue(){
+  const rows=[];
+  const types=['dual','high','train'];
+  for(let safe=0;safe<3;safe++){
+    const [a,b]=[0,1,2].filter(i=>i!==safe);
+    for(const x of types){
+      for(const lane of [a,b]) rows.push({safe,items:[[x,lane]]});
+      for(const y of types) rows.push({safe,items:[[x,a],[y,b]]});
+    }
+    if(safe!==1) rows.push({safe,items:[['train',2-safe,safe===0?-5:5]]});
+  }
+  // Voie de repli + barrière fine et deux rames en enfilade.
+  for(const safe of [0,1,2]) for(const lane of [0,1,2]){
+    if(lane===safe)continue;
+    for(const style of ['line','jump','switch']){
+      const other=3-safe-lane;
+      if(style==='switch' && Math.abs(other-lane)!==1)continue;
+      const items=[['low',lane,0,barrierOffset(SPEED_MAX)],['train',lane],['train',lane,0,-TRAIN_LEN]];
+      if(style!=='line')items.push(['dual',lane,0,-13,TRAIN_H]);
+      if(style==='switch')items.push(['train',other],['train',other,0,-TRAIN_LEN]);
+      rows.push({safe,items,style,lane});
+    }
+  }
+  for(const row of rows)if(!row.style){
+    row.items=row.items.flatMap(item=>item[0]==='train'&&!item[2]
+      ? [['low',item[1],0,barrierOffset(SPEED_MAX)],item] : [item]);
+  }
+  return rows;
+}
+const rows=catalogue();
+function allowed(from,row){return Math.abs(row.safe-from)<=1}
+function spacing(row){return PATTERN_LEN+(row.style?TRAIN_LEN:0)}
+// Les chiffres indiquent la voie dégagée à chaque rangée.
+const routes=['010','121','101','01210','21012','10121','12101','00122','22100','0110','2112','10012','12210','01221','21001','11011'];
+let sectionIndex=0,lastRoute=-1;
+function spawnRoute(z,index){
+  const route=routes[index],step=Math.max(11,run.speed*.84);
+  for(let i=0;i<route.length;i++){
+    const free=Number(route[i]),at=z-i*step;
+    const side=[0,1,2].filter(l=>l!==free);
+    if((i+index)%2)side.reverse();
+    const [left,right]=side;
+    if(index%3===0)addHigh(at,left);else addDual(at,left);
+    if(index%4!==1){
+      if((index+i)%2)addHigh(at,right);else addDual(at,right);
+    }else addCoin(LANES[right],1,at);
+    // Pièces en retrait de la barre, hors du couloir de passage.
+    addCoin(LANES[left],1,at+2.6);
+  }
+  previousLane=Number(route.at(-1));lastRoute=index;
+  return PATTERN_LEN+step*(route.length-1);
+}
+function spawnSection(z){
+  const n=sectionIndex++;
+  if(n>=3 && (n%3===0 || (n%3===2 && Math.random()<.30))){
+    const choices=routes.map((_,i)=>i).filter(i=>i!==lastRoute&&Math.abs(Number(routes[i][0])-previousLane)<=1);
+    return spawnRoute(z,choices[Math.floor(Math.random()*choices.length)]);
+  }
+  const slot=n<3?n:[0,1,2,4,5,6,7][Math.floor(Math.random()*7)];
+  return spawnClassic(z,slot);
+}
+function spawnClassic(z,slot){
+  if(slot===1){
+    // Couloir central, avec des pièces uniquement sur les deux toits.
+    for(const lane of [0,2]){
+      addTrain(z,lane);
+      for(const d of [-COIN_STEP,0,COIN_STEP])addCoin(LANES[lane],TRAIN_H+.95,z+d);
+    }
+    addDual(z-3,1);
+    previousLane=1;
+    return PATTERN_LEN;
+  }
+  if(slot===2||slot===6){
+    // Les trois voies restent synchronisées, même à vitesse maximale.
+    const gap=Math.max(9,run.speed*.66);
+    const count=slot===2?3:5;
+    for(let i=0;i<count;i++){
+      const at=z-gap*i;
+      for(let lane=0;lane<3;lane++){
+        if(i%2)addDual(at,lane);else addHigh(at,lane);
+        if(i<count-1&&lane!==previousLane)addCoin(LANES[lane],1,at-gap/2);
+      }
+    }
+    return PATTERN_LEN+(count-1)*gap;
+  }
+  return spawnPattern(z);
+}
+function spawnPattern(z){
+  const level=Math.min(1,run.distance/1800);
+  const double=Math.random()<.25+.65*level;
+  const first=z===-FIRST_ROW;
+  const rooftop=first||Math.random()<.42;
+  const options=rows.filter(row=>allowed(previousLane,row) && (rooftop ?
+    row.style && (!first || (row.lane===1 && row.style==='line')) :
+    !row.style && (row.items.filter(item=>!item[3]).length===2)===double && (level>.3 || !row.items[0][2])));
+  const row=options[Math.floor(Math.random()*options.length)];
+  previousLane=row.safe;
+  for(const [type,lane,v,off=0,base=0] of row.items){
+    const offset=off>0 && type==="low"?barrierOffset(run.speed):off;
+    if(type==='dual')addDual(z+offset,lane,base);
+    else ({train:addTrain,low:addLow,high:addHigh})[type](z+offset,lane,v);
+    if(type==='train'&&!v&&!row.style)for(let i=-COIN_STEP;i<=COIN_STEP;i+=COIN_STEP)addCoin(LANES[lane],TRAIN_H+.95,z+i);
+  }
+  if(row.style){
+    for(let i=6;i>=-22;i-=COIN_STEP){
+      const cross=row.style==='switch'?THREE.MathUtils.clamp((-i-1)/9,0,1):0;
+      const x=THREE.MathUtils.lerp(LANES[row.lane],LANES[3-row.safe-row.lane],cross);
+      addCoin(x,TRAIN_H+.95,z+i);
+    }
+  }
+  // Réserver la voie praticable au défi sans pièce.
+  const open=[0,1,2].find(l=>l!==row.safe&&!row.items.some(([,lane,v])=>v||lane===l));
+  if(open!==undefined){
+    for(let i=-COIN_STEP;i<=COIN_STEP;i+=COIN_STEP)addCoin(LANES[open],1,z+i);
+  }else if(!row.style){
+    const jumpLane=row.items.find(([type])=>type==='dual'||type==='high');
+    if(jumpLane)for(const d of [-COIN_STEP,COIN_STEP])addCoin(LANES[jumpLane[1]],1,z+d);
+  }
+  return spacing(row);
+}
+
+// ---------- Contrôles ----------
+function moveLane(dir) {
+  if(state!=='playing'||run.retry>0)return;
+  if(run.wallDir===-dir && Math.abs(run.x)>3.92){
+    run.wallDir=0;
+    return;
+  }
+  const next=run.lane+dir;
+  if(next<0||next>2){
+    // Une commande volontaire depuis la voie extérieure, jamais la répétition du clavier.
+    if(!run.wallLock)run.wallDir=dir;
+    return;
+  }
+  run.wallDir=0;
+  run.lane=next;
+}
+function advanceLane(r,dt){
+  r.wallLock=Math.max(0,(r.wallLock||0)-dt);
+  if(r.wallPause>0){r.wallPause=Math.max(0,r.wallPause-dt);return;}
+  const target=r.wallDir?r.wallDir*(FENCE_X-.16-SIDE_RADIUS):LANES[r.lane];
+  const step=LANE*dt/LANE_TIME;
+  const dx=target-r.x;
+  r.x+=Math.sign(dx)*Math.min(Math.abs(dx),step);
+  if(!r.wallDir||Math.abs(r.x-target)>.0001)return;
+  const dir=r.wallDir;
+  r.wallDir=0;
+  r.wallLock=.23;r.wallPause=.06;
+  r.retry=.10;
+  const result=impact(r,{o:{type:'fence'},side:false,fatal:false,dir:-dir});
+  r.push=-dir;
+  return result;
+}
+
+function jump() {
+  if (state !== 'playing') return;
+  if(run.dropTarget){run.queuedJump=true;return;}
+  if (run.onGround || run.edgeTime>0) {
+    run.edgeTime=0;
+    run.vy = JUMP_V;run.rollQueued=false;run.roofTime=0;
+    run.onGround = false;
+    run.rolling = false;
+  }
+}
+
+function roll() {
+  if (state !== 'playing') return;
+  if (!run.onGround && !(run.roofTime>0)) {
+    // Mémoriser une descente demandée juste avant la barrière fine.
+    const top=surface(run.x,run.y);
+    const near=obstacles.find(o=>(o.type==='low'||o.type==='dual') && run.y>=o.maxY &&
+      Math.abs(run.x-o.x)<=o.halfW+PLAYER_HALF &&
+      o.z>=-run.speed*.14 && o.z<=run.speed*.06);
+    if(near && top<near.maxY && near.z<0){run.dropTarget=near;return;}
+    run.y=Math.max(top,near?near.maxY:0);
+    run.edgeTime=0;
+    run.vy = 0;
+    run.onGround = true;
+    if(run.y>0 && run.y!==TRAIN_H){run.rolling=false;return;}
+  }
+  if(run.rolling){run.rollQueued=true;return;}
+  {
+    run.rollQueued=false;run.rolling = true;
+    run.rollT = 0;
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if(e.repeat && ['ArrowLeft','ArrowRight','KeyA','KeyQ','KeyD'].includes(e.code)){e.preventDefault();return;}
+  if (state !== 'playing') {
+    if (e.code === 'Space' || e.code === 'Enter') startGame();
+    return;
+  }
+  if (e.repeat && ['ArrowDown','KeyS','ArrowUp','KeyW','KeyZ','Space'].includes(e.code)) { e.preventDefault(); return; }
+  switch (e.code) {
+    case 'ArrowLeft': case 'KeyA': case 'KeyQ': moveLane(-1); break;
+    case 'ArrowRight': case 'KeyD': moveLane(1); break;
+    case 'ArrowUp': case 'KeyW': case 'KeyZ': case 'Space': jump(); break;
+    case 'ArrowDown': case 'KeyS': roll(); break;
+  }
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+});
+
+let touchStart = null;
+canvas.addEventListener('touchstart', (e) => {
+  const t = e.changedTouches[0];
+  touchStart = { x: t.clientX, y: t.clientY };
+}, { passive: true });
+canvas.addEventListener('touchend', (e) => {
+  if (!touchStart) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - touchStart.x;
+  const dy = t.clientY - touchStart.y;
+  touchStart = null;
+  if (state !== 'playing') { startGame(); return; }
+  if (Math.abs(dx) < 28 && Math.abs(dy) < 28) { jump(); return; }
+  if (Math.abs(dx) > Math.abs(dy)) moveLane(dx > 0 ? 1 : -1);
+  else if (dy < 0) jump();
+  else roll();
+}, { passive: true });
+
+playBtn.addEventListener('click', startGame);
+
+// ---------- Boucle de jeu ----------
+// Le premier geste utilisateur active le son. Une source par pièce, même en rafale.
+let audioCtx,coinBuffer;
+function enableAudio(){
+  try{
+    if(!audioCtx){
+      audioCtx=new AudioContext();
+      const bytes=Uint8Array.from(atob('UklGRgZeAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAATElTVBoAAABJTkZPSVNGVA4AAABMYXZmNjMuMTYuMTAwAGRhdGHAXQAA//8AAP////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAA///////////////////+/////v////7////+/////v///////////////////////////////////////////////////////////////////////////wAA//8AAP//AAD//wAA//8AAP//AAD/////AAD//wAA//8AAP//AAD//wAA//8AAP//////////AAD//wAA//8AAP////8AAP//AAD/////AAD//wAA//8AAP//AAD/////AAD//wAA//8AAP//AAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD///////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8BAAAAAAABAP//AQD//wEAAAAAAAEAAAABAAAAAAAAAAAAAQAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAQD//wAAAQD+/wIA/////wIA/f8CAAAA//8CAP3/AgD//wAAAwD9/wMA/f8BAAAA/v8DAP3/AQD//wIA//8BAAAA//8EAP7///8FAP3/AgABAPv/BwD7/wYA/v/+/wUA/P8GAPz/AwABAP//AwD9/wEAAgD///7/AwD+/wIAAQD8/wMAAQD+/wEA/////wQA/P8BAAEA/v8DAAAA//8EAPz/AwD+/wAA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AAAAAAEA//8BAAAAAAAAAAAAAQAAAAAAAAAAAAEAAQABAAEAAQABAAAAAQAAAAAAAQAAAAEAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAAABAAAAAQAAAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAIAAQABAAIAAQABAAEAAQABAAIAAQABAAIAAQABAAIAAQACAAEAAgABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQAAAAEAAQAAAAEAAQAAAAEAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAQAAAAEAAQAAAAEAAQABAAEAAQAAAAEAAQAAAAEAAQAAAAEAAQAAAAEAAQAAAAEAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEAAQABAAEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAEAAAABAAAAAQAAAAEAAAABAAAAAAAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAEAAAABAAAAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAAAAAAEAAQAAAAAAAAAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//AAAAAAAAAAAAAP//AAAAAP//AAAAAAAAAAAAAP//AAAAAAAAAAAAAP//AAAAAP//AAAAAP//AAAAAP//AAD//wAAAAD//wAA//8AAP//AAAAAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),x=>x.charCodeAt(0));
+      audioCtx.decodeAudioData(bytes.buffer).then(b=>coinBuffer=b).catch(()=>{});
+    }
+    if(audioCtx.state!=='running')audioCtx.resume().catch(()=>{});
+  }catch{}
+}
+function coinPing(){
+  if(!coinBuffer||!audioCtx)return;
+  const hit=audioCtx.createBufferSource(), gain=audioCtx.createGain();
+  hit.buffer=coinBuffer;hit.connect(gain);gain.connect(audioCtx.destination);
+  gain.gain.value=.45;hit.start();
+}
+function startGame() {
+  enableAudio();
+  resetWorld();
+  state = 'playing';
+  overlay.classList.add('hidden');
+  scoreEl.textContent = '0';
+  speedEl.textContent='55';
+  coinsEl.textContent = '0';
+}
+
+function gameOver(reason='Collision') {
+  if (state !== 'playing') return;
+  state = 'over';
+  const score = scoreFor(run);
+  let best = 0;
+  try { best = Number(localStorage.getItem(bestKey)) || 0; } catch (_) {}
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem(bestKey, String(best)); } catch (_) {}
+  }
+  resultEl.innerHTML = `<b>${score} pts</b>${reason}<br>${run.coins} pièces · ${Math.floor(run.distance)} m · record ${best}`;
+  playBtn.textContent = 'REJOUER';
+  overlay.classList.remove('hidden');
+}
+
+function surface(x,y){
+  let top=0;
+  for(const o of obstacles){
+    if(o.type!=='train' && o.type!=='low' && o.type!=='dual')continue;
+    if(Math.abs(x-o.x)>o.halfW+PLAYER_HALF || Math.abs(o.z)>o.halfD+PLAYER_HALF)continue;
+    if(y>=o.maxY)top=Math.max(top,o.maxY);
+  }
+  return top;
+}
+function vertical(r,dt){
+  r.edgeTime=Math.max(0,(r.edgeTime||0)-dt);
+  if(r.dropTarget){
+    const o=r.dropTarget;
+    if(Math.abs(r.x-o.x)>o.halfW+PLAYER_HALF){
+      r.dropTarget=null;r.queuedJump=false;
+    }else if(o.z>=-o.halfD-PLAYER_HALF){
+      r.dropTarget=null;
+      r.y=o.maxY;r.vy=0;r.onGround=true;r.rolling=false;
+      if(r.queuedJump){r.queuedJump=false;jump();}
+      return;
+    }
+  }
+  let floor=surface(r.x,r.y);
+  // Une traversée latérale peut se terminer sur un toit de même hauteur.
+  // Le délai ne s'ouvre que depuis un bord latéral, jamais depuis le sol.
+  const dx=LANES[r.lane]-r.x;
+  if(r.onGround && r.y===TRAIN_H && floor<TRAIN_H && Math.abs(dx)>.01){
+    const fromSide=obstacles.some(o=>o.type==='train' &&
+      Math.abs(o.z)<=o.halfD+PLAYER_HALF && Math.abs(o.x-r.x)<o.halfW+PLAYER_HALF+.36 &&
+      (r.x-o.x)*dx>0);
+    if(fromSide)r.roofTime=.25;
+  }
+  if(r.roofTime>0){
+    r.roofTime=Math.max(0,r.roofTime-dt);
+    const target=obstacles.find(o=>o.type==='train' && !o.vx &&
+      Math.abs(o.x-LANES[r.lane])<.01 && Math.abs(o.z)<=o.halfD+PLAYER_HALF);
+    if(target && Math.abs(r.x-target.x)<=target.halfW+PLAYER_HALF && r.y>=TRAIN_H-.82){
+      r.y=TRAIN_H;r.vy=0;r.onGround=true;r.roofTime=0;floor=TRAIN_H;
+    }
+  }
+  if(r.onGround && r.y>0 && r.y!==TRAIN_H && floor<r.y)r.edgeTime=.14;
+  if(r.onGround && floor<r.y)r.onGround=false;
+  if(r.onGround)return;
+  r.y+=r.vy*dt-GRAVITY*dt*dt/2;
+  r.vy-=GRAVITY*dt;
+  if(r.y<=floor && r.vy<=0){
+    r.y=floor;r.vy=0;r.onGround=true;r.edgeTime=0;
+  }
+}
+// Une seule pénalité par contact continu. Priorité au choc frontal.
+const CHASE_TIME=5;
+function collide(px,py,ph){
+  let best=null;
+  for(const o of obstacles){
+    const dx=px-o.x;
+    const overlap=o.halfW+PLAYER_HALF-Math.abs(dx);
+    if(overlap<=.025 || Math.abs(o.z)>o.halfD+PLAYER_HALF ||
+       py>=o.maxY-.015 || py+ph<=o.minY+.015){
+      o.touching=false;
+      continue;
+    }
+    const solid=o.type==='train';
+    const side=solid && (overlap<.42 || (o.type==='train' && o.z>-o.halfD+.12 && Math.abs(dx)>.7));
+    const fatal=solid&&!side;
+    if(o.touching && !side)continue;
+    if(!best || fatal || (side&&!best.fatal)) best={o,side,fatal,dir:dx<0?-1:1};
+  }
+  return best;
+}
+function impact(r,hit){
+  if(!hit)return;
+  const {o,side,fatal,dir}=hit;
+  const again=o.touching;
+  o.touching=true;
+  if(side){
+    // Repousser vers la voie libre sans traverser la rame.
+    const edge=o.x+dir*(o.halfW+PLAYER_HALF+.04);
+    const lane=dir>0?Math.ceil(edge/LANE)+1:Math.floor(edge/LANE)+1;
+    if(lane<0||lane>2)return 'Coincé contre le train';
+    r.wallDir=0;r.lane=lane;r.x=edge;r.retry=.12;
+  }
+  if(again)return;
+  if(fatal)return 'Choc frontal avec un train';
+  if(r.chase>0)return 'Le garde t’a rattrapé';
+  r.chase=CHASE_TIME;r.stumble=.46;r.push=side?dir:1;
+  if(o.type==='high'){r.rolling=true;r.rollT=0;}
+  if((o.type==='low'||o.type==='dual')&&!side){
+    r.vy=Math.max(r.vy,3);r.onGround=false;
+  }
+}
+function tickChase(r,dt){
+  for(const k of ['retry','stumble','chase'])r[k]=Math.max(0,r[k]-dt);
+}
+
+const warning=document.getElementById('pursuit');
+const guard=new THREE.Group(), uniform=rig.clone();
+guard.add(uniform);scene.add(guard);guard.visible=false;
+const original=[],copies=[];
+rig.traverse(m=>original.push(m));uniform.traverse(m=>copies.push(m));
+const twin=m=>copies[original.indexOf(m)];
+const navy=new THREE.MeshLambertMaterial({color:0x183359});
+const red=new THREE.MeshLambertMaterial({color:0xbe332c});
+const gold=new THREE.MeshLambertMaterial({color:0xffbd47});
+uniform.traverse(m=>{
+  if(!m.isMesh)return;
+  if([NM.gi,NM.pants,NM.hood,NM.giDark].includes(m.material))m.material=navy;
+  if(m.material===NM.wrap)m.material=red;
+  if(m.material===NM.belt)m.material=gold;
+});
+const crown=twin(headG);
+piece(crown,new THREE.ConeGeometry(.54,.31,24),red,0,.32,0);
+piece(crown,new THREE.CylinderGeometry(.54,.55,.045,24),gold,0,.16,0);
+piece(crown,new THREE.SphereGeometry(.07,10,8),gold,0,.49,0);
+const badge=piece(twin(upperPivot),new THREE.BoxGeometry(.24,.24,.055),gold,0,.27,.215);
+badge.rotation.z=Math.PI/4;
+guard.scale.set(1.09,1.04,1.09);
+const guardLegs=legs.map(twin),guardArms=arms.map(twin),guardKnees=knees.map(twin);
+function showChase(r,dt){
+  const active=r.chase>0;
+  warning.hidden=!active;guard.visible=active;
+  pullback+=((active?1.55:0)-pullback)*(1-Math.exp(-7*dt));
+  if(!active)return;
+  warning.firstElementChild.style.transform='scaleX('+(r.chase/CHASE_TIME)+')';
+  const fade=Math.max(0,1-Math.min(CHASE_TIME-r.chase,r.chase)/.65);
+  const x=r.x+(r.lane===2?-.76:.76);
+  if(r.chase===CHASE_TIME)guard.position.set(x,r.y,4.7);
+  guard.position.x+=(x-guard.position.x)*(1-Math.exp(-9*dt));
+  guard.position.y+=(r.y-guard.position.y)*(1-Math.exp(-10*dt));
+  guard.position.z=1.55+fade*3.4;
+  const p=r.time*14;
+  uniform.position.y=-.09*Math.abs(Math.sin(p));
+  twin(upperPivot).rotation.x=-.22;
+  for(let i=0;i<2;i++){
+    const s=p+i*Math.PI;
+    guardLegs[i].rotation.x=.12+.74*Math.sin(s);
+    guardKnees[i].rotation.x=-.17-.98*Math.max(0,Math.cos(s));
+    guardArms[i].rotation.x=-.2-.92*Math.sin(s);
+    twin(elbows[i]).rotation.x=1.15;
+  }
+  if(r.stumble>0){
+    const t=r.stumble/.46;
+    player.rotation.z+=r.push*.31*t*Math.sin(10*t);
+
+  }
+}
+
+﻿﻿const hero=(()=>{
+  // Personnage articulé, construit dans le repère du coureur.
+  const mat=c=>new THREE.MeshStandardMaterial({color:c,roughness:.8});
+  const skin=mat(0x9b4830),lip=mat(0x662623),hair=[0x321d22,0x462728,0x5b3128,0x392020].map(mat);
+  const gold=new THREE.MeshStandardMaterial({color:0xffbc39,metalness:.32,roughness:.33});
+  const white=mat(0xfffcf4),sole=mat(0xc2cde1),jeans=mat(0x21448e),seam=mat(0x172e69),ink=mat(0x211821);
+  const sphere=new THREE.SphereGeometry(1,16,12);
+  function node(parent,x=0,y=0,z=0){const n=new THREE.Group();parent.add(n);n.position.set(x,y,z);return n}
+  function oval(n,c,x,y,z,w,h,d){return piece(n,sphere,c,x,y,z,w,h,d)}
+  function tube(n,c,pts,r){
+    const path=new THREE.CatmullRomCurve3(pts.map(p=>new THREE.Vector3(...p)));
+    return piece(n,new THREE.TubeGeometry(path,12,r,6,false),c);
+  }
+  function fabric(parent,c,profile){
+    const mesh=piece(parent,new THREE.LatheGeometry(profile.map(([y,w])=>new THREE.Vector2(w,y)),20),c);
+    return mesh;
+  }
+  const tumble=node(player),hips=node(tumble),chest=node(hips),head=node(chest,0,.60,-.03);
+  fabric(chest,white,[[-.105,0],[-.103,.228],[-.065,.24],[.08,.219],[.25,.214],[.36,.231],[.445,.20],[.47,.112],[.46,0]]).scale.z=.76;
+  oval(chest,skin,0,.449,-.017,.125,.11,.115);
+  oval(head,skin,0,.108,0,.237,.258,.225);
+  oval(head,skin,0,.026,-.052,.199,.17,.184);
+  oval(head,hair[0],0,.187,.047,.259,.234,.236);
+  oval(head,skin,0,.042,-.235,.043,.039,.037);
+  tube(head,lip,[[-.064,-.021,-.219],[0,-.038,-.224],[.062,-.018,-.22]],.009);
+  for(const s of [-1,1]){
+    oval(head,skin,s*.225,.049,0,.043,.068,.039);
+    oval(head,gold,s*.24,.013,-.03,.017,.02,.017);
+    oval(head,white,s*.093,.099,-.209,.057,.032,.019);
+    oval(head,ink,s*.091,.098,-.225,.024,.029,.012);
+    oval(head,white,s*.09-.007,.11,-.236,.008,.008,.005);
+    tube(head,hair[0],[[s*.036,.152,-.221],[s*.105,.165,-.204],[s*.164,.15,-.167]],.015);
+  }
+  tube(chest,gold,[[-.13,.478,-.047],[-.106,.36,-.16],[0,.25,-.179],[.106,.36,-.16],[.13,.478,-.047]],.014);
+  const pendant=node(chest,0,.225,-.19);
+  oval(pendant,gold,0,0,0,.065,.065,.016);
+  piece(pendant,new THREE.TorusGeometry(.049,.006,6,20),gold,0,0,-.014);
+  const locks=[];
+  for(let i=0;i<27;i++){
+    const a=-2.13+i*4.26/26, x=Math.sin(a),z=Math.cos(a),d=.32+.11*Math.cos(a)+.045*Math.sin(i*37);
+    const lock=node(head,x*.105,.375-.015*Math.cos(a*4),z*.088+.03);
+    const pts=[[0,0,0],[.096*x,-.055,.10*z],[.146*x,-.17,.142*z],[.162*x,-.30,.16*z+.02],[.159*x+.023*Math.sin(i*13),-.21-d*.58,.18*z+.036],[.144*x+.032*Math.sin(i),-.23-d,.20*z+.065]];
+    tube(lock,hair[i%4],pts,.034+(i%3)*.003);
+    oval(lock,hair[i%4],...pts[5],.034,.046,.034);
+    lock.children.forEach(m=>m.castShadow=false);locks.push(lock);
+  }
+  const limbs=[];
+  for(const s of [-1,1]){
+    const hip=node(hips,s*.112),knee=node(hip,0,-.287),foot=node(knee,0,-.275);
+    fabric(hip,jeans,[[-.36,0],[-.33,.124],[-.255,.143],[-.1,.135],[.01,.12],[.07,0]]);
+    fabric(knee,jeans,[[-.301,0],[-.298,.122],[-.25,.14],[-.207,.13],[-.193,.143],[-.077,.127],[0,.138],[.055,.12],[.075,0]]);
+    oval(knee,seam,0,-.262,0,.133,.026,.13);
+    oval(foot,white,0,-.015,-.069,.126,.102,.219);
+    oval(foot,sole,0,-.072,-.07,.129,.054,.222);
+    oval(foot,white,0,-.084,-.072,.125,.041,.217);
+    const arm=node(chest,s*.212,.38),elbow=node(arm,0,-.24);
+    oval(arm,skin,0,-.089,0,.075,.174,.082);
+    oval(elbow,skin,0,-.082,0,.064,.143,.066);
+    oval(elbow,skin,0,-.22,-.015,.058,.081,.072);
+    oval(elbow,skin,-s*.038,-.205,-.054,.031,.046,.033);
+    if(s===1)piece(elbow,new THREE.CylinderGeometry(.062,.063,.049,14),gold,0,-.157,0);
+    limbs.push({s,hip,knee,foot,arm,elbow});
+  }
+  // Ombre de contact sur le sol et les toits.
+  const shadow=new THREE.Mesh(new THREE.CircleGeometry(1,28),new THREE.MeshBasicMaterial({color:0x20182b,transparent:true,opacity:.32,depthWrite:false}));
+  shadow.rotation.x=-Math.PI/2;scene.add(shadow);
+  let lean=0,air=0,land=0,wasAir=false,prevX=0;
+  function draw(r,t,active,dt){
+    const p=r.runPhase, stride=Math.sin(p), low=active&&r.rolling,flying=active&&!r.onGround;
+    const ease=k=>1-Math.exp(-k*dt);
+    const dx=Math.max(-1,Math.min(1,(r.x-prevX)/Math.max(.001,dt*LANE/LANE_TIME)));
+    prevX=r.x;lean+=(dx-lean)*ease(16);
+    if(wasAir&&!flying)land=1;
+    wasAir=flying;land*=Math.exp(-dt*12);
+    air+=((flying?1:0)-air)*ease(19);
+    const q=low?r.rollT/ROLL_TIME:0;
+    const tuck=low?Math.min(1,q*9,(1-q)*9):0;
+    const pulse=.5-.5*Math.cos(p*2),mix=THREE.MathUtils.lerp;
+    const fall=Math.min(1,Math.max(0,.5-r.vy/(2*JUMP_V)));
+    const hop=Math.sin(Math.PI*fall);
+    player.rotation.z=-lean*.43*Math.max(0,Math.min(1,(FENCE_X-.44-Math.abs(r.x))/.85))+(r.stumble>0?r.push*.22*Math.sin(r.stumble*21):0);
+    player.rotation.y=-lean*.24;
+    tumble.position.y=.53+.018*tuck;
+    tumble.scale.setScalar(1-.21*tuck);
+    tumble.rotation.x=-2*Math.PI*q;
+    hips.position.set(.03*stride,.177+.071*pulse*(1-air)-.065*land-.34*tuck,.45*tuck);
+    hips.rotation.y=.17*stride*(1-air);
+    chest.rotation.set(-.19-.11*pulse-.75*tuck-.16*land-r.stumble*.6,-.38*stride*(1-air),.038*stride);
+    head.rotation.set(.16+.064*pulse-.44*tuck,.16*stride,-lean*.1);
+    pendant.rotation.z=.2*stride;
+    for(const {s,hip,knee,foot,arm,elbow} of limbs){
+      const theta=p+(s>0?Math.PI:0),sine=Math.sin(theta);
+      const bend=Math.max(0,Math.cos(theta+.45));
+      hip.rotation.x=mix(mix(.09+.79*sine,s>0?.23+hop*1.1:-.21,air),1.85,tuck);
+      knee.rotation.x=mix(mix(-.19-1.42*bend*bend,s>0?-.92:-.53-.67*hop,air),-2.37,tuck);
+      foot.rotation.x=mix(-.55*(hip.rotation.x+knee.rotation.x)-.24*bend,-.3,tuck);
+      arm.rotation.set(mix(mix(-.22-.83*sine,s*(.63-fall*.55),air),.85,tuck),0,s*(.19+.44*air+.06*sine));
+      elbow.rotation.x=mix(.85+.24*Math.max(0,-sine),.24+.32*hop,air)+tuck*.6;
+    }
+    for(let i=0;i<locks.length;i++){
+      const m=locks[i];m.rotation.x=-.19-.105*Math.sin(2*p+i*.29)-.18*air+.19*land;
+      m.rotation.z=.11*Math.sin(p+i*.35)-lean*.28;
+    }
+    const floor=surface(r.x,r.y);
+    shadow.position.set(r.x,floor+.205,0);shadow.scale.set(.4, .32,1);
+    shadow.material.opacity=.32/(1+Math.max(0,r.y-floor)*.7);
+  }
+  return {draw,hips,head};
+})();
+
+
+
+const clock = new THREE.Clock();
+
+function update(dt) {
+  tGlobal += dt;
+  // décor qui défile en permanence
+  const scroll = (state === 'playing' ? run.speed : 4) * dt;
+  village.position.z=(village.position.z+scroll)%72;
+  M.ground.map.offset.y=(M.ground.map.offset.y+scroll/6)%1;
+  M.ballast.map.offset.y=(M.ballast.map.offset.y+scroll/2.2)%1;
+  sleepers.position.z=(sleepers.position.z+scroll)%SLEEPER_STEP;
+  // décor japonais : défilement, nettoyage, nouveaux segments
+  for (let i = jpProps.length - 1; i >= 0; i--) {
+    const p = jpProps[i];
+    p.position.z += scroll;
+    if (p.userData.sway) p.userData.sway.rotation.y = Math.sin(tGlobal * 2.2 + p.position.z * 0.25) * 0.35;
+    if (p.position.z > 16) {
+      releaseProp(p);
+      jpProps.splice(i, 1);
+    }
+  }
+  jpCursorZ += scroll;
+  while (jpCursorZ > JP.far) {
+    jpCursorZ -= JP.segLen;
+    jpSegment(jpCursorZ);
+  }
+  updatePetals(dt, scroll, tGlobal);
+
+  if (state === 'playing') {
+    const r = run;
+    tickChase(r,dt);
+    r.time += dt;
+    const dz=scroll;
+    r.distance+=dz;
+    r.speed=speedAt(r.distance);
+    const kmh=r.distance>=MAX_SPEED_DISTANCE?100:Math.floor(r.speed*3.6);
+    if(kmh!==r.displaySpeed){speedEl.textContent=String(kmh);r.displaySpeed=kmh;}
+
+    // voie : traversée en 0,27 s, en ligne droite
+    const wallResult=advanceLane(r,dt);
+    if(wallResult){gameOver(wallResult);return;}
+
+    // défilement des obstacles et pièces
+    for (let i = obstacles.length - 1; i >= 0; i--) {
+      const o = obstacles[i];
+      o.z += dz;
+      o.mesh.position.z += dz;
+      if (o.vx) {
+        // rame en mouvement : elle traverse les voies et rebondit d'une voie de chaque côté
+        o.x += o.vx * dt;
+        if (Math.abs(o.x - o.originX) > LANE || Math.abs(o.x)>LANE) {
+          o.x = Math.max(-LANE,Math.min(LANE,o.x));
+          o.vx = -o.vx;
+        }
+        o.mesh.position.x = o.x;
+      }
+      if (o.mesh.position.z > 14) {
+        scene.remove(o.mesh);
+        obstacles.splice(i, 1);
+      }
+    }
+    vertical(r,dt);
+
+    // roulade
+    if (r.rolling) {
+      r.rollT += dt;
+      if(r.rollT>=ROLL_TIME){
+        r.rollT-=ROLL_TIME;
+        r.rolling=!!r.rollQueued;
+        r.rollQueued=false;
+      }
+    }
+
+    const ph = r.rolling ? ROLL_H : PLAYER_H;
+
+    // pose + animation
+    player.position.set(r.x, r.y, 0);
+    r.runPhase+=dt*(10.4+r.speed*.217);
+
+    for (let i = coins.length - 1; i >= 0; i--) {
+      const c = coins[i];
+      c.z += dz;
+      c.mesh.position.z += dz;
+
+      if (collects(r,c)) {
+        c.taken = true;
+        r.coins++;
+        coinPing();
+        coinsEl.textContent = String(r.coins);
+        scene.remove(c.mesh);
+        coins.splice(i, 1);
+        continue;
+      }
+      if (c.z > 14) {
+        scene.remove(c.mesh);
+        coins.splice(i, 1);
+      }
+    }
+    // nouveaux motifs
+    spawnCursorZ += dz;
+    if (spawnCursorZ > SPAWN_Z) {
+      spawnCursorZ -= spawnSection(spawnCursorZ);
+    }
+
+    const result=impact(r,collide(r.x,r.y,ph));
+    if(result)gameOver(result);
+    player.position.x=r.x;
+    showChase(r,dt);
+    if(state==='over')warning.hidden=true;
+
+    if(scoreEl.textContent!==String(scoreFor(r)))scoreEl.textContent=String(scoreFor(r));
+  } else if (state === 'menu') {
+    // le ninja court sur place derrière le menu
+    run.runPhase += dt * 9;
+
+  }
+
+  // Suivre la position réelle, avec un amortissement indépendant de la fréquence.
+  const playing=state==='playing';
+  const tx=playing?run.x:0;
+  const ty=CAM.height+(playing?Math.min(run.y,TRAIN_H)+Math.max(0,run.y-TRAIN_H)*.65:0);
+  camX+=(tx-camX)*(1-Math.exp(-CAM.speedX*dt));
+  camY+=(ty-camY)*(1-Math.exp(-CAM.speedY*dt));
+  aimCamera();
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  // Limiter le déplacement par pas pour ne pas sauter une barrière fine.
+  const steps=Math.max(1,Math.ceil(dt*90));
+  for(let i=0;i<steps;i++)update(dt/steps);
+  if(state!=='over')hero.draw(run,tGlobal,state==='playing',dt);
+  renderer.render(scene, camera);
+}
+
+newRun();
+resetWorld();
+state = 'menu';
+loop();
+</script>
+</body>
+</html>
